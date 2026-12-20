@@ -1,0 +1,24 @@
+{
+  "forum_url": "https://www.51kanong.com/forum.php?mod=forumdisplay&fid=169&filter=author&orderby=dateline",
+  "dingtalk": {
+    "webhook": "",
+    "secret": "",
+    "keyword": "",
+    "msg_type": "actionCard",
+    "at_all": false
+  },
+  "monitor": {
+    "mode": "new_post_only",
+    "poll_interval_seconds": 50,
+    "initial_send_count": 1,
+    "max_images_per_post": 4,
+    "max_body_chars": 300,
+    "include_pinned": false,
+    "only_with_images": false,
+    "include_keywords": [],
+    "exclude_keywords": [],
+    "send_delay_seconds": 3.5,
+    "request_timeout_seconds": 15,
+    "state_file": "state.json"
+  }
+}

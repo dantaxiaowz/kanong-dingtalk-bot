@@ -1,0 +1,76 @@
+name: 51kanong 羊毛交流 -> 钉钉24小时推送
+
+on:
+  schedule:
+    # 每 5 分钟触发一次（注意：Public 公开仓库无限免费时长；Private 私有仓库免费版每月限 2000 分钟，建议改为 */25 * * * *）
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '运行模式：once(单次抓取) / loop(持续轮询240秒) / test(发1条测试消息)'
+        required: false
+        default: 'once'
+        type: choice
+        options:
+          - once
+          - loop
+          - test
+
+concurrency:
+  group: kanong-dingtalk-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: 安装依赖
+        run: pip install -r requirements.txt
+
+      - name: 恢复上次推送去重状态 (state.json)
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: kanong-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            kanong-state-
+
+      - name: 抓取新帖并推送到钉钉群
+        env:
+          DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
+          DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
+          DINGTALK_KEYWORD: ${{ secrets.DINGTALK_KEYWORD }}
+          INPUT_MODE: ${{ inputs.mode || 'once' }}
+        run: |
+          if [ -z "$DINGTALK_WEBHOOK" ]; then
+            echo "::error::未配置 GitHub Secret: DINGTALK_WEBHOOK！请到仓库 Settings -> Secrets and variables -> Actions 中添加。"
+            exit 1
+          fi
+
+          if [ "$INPUT_MODE" = "test" ]; then
+            python monitor.py --config config.github.json --no-log-file --test-send
+          elif [ "$INPUT_MODE" = "loop" ]; then
+            python monitor.py --config config.github.json --no-log-file --duration-seconds 240
+          else
+            # 如需在公开仓库中实现约 50 秒一次的近实时推送，可将下行改为：
+            # python monitor.py --config config.github.json --no-log-file --duration-seconds 240
+            python monitor.py --config config.github.json --no-log-file --once
+          fi
+
+      - name: 保存最新推送去重状态 (state.json)
+        if: always() && hashFiles('state.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: kanong-state-${{ github.run_id }}-${{ github.run_attempt }}

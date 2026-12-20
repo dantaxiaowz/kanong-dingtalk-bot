@@ -1,0 +1,15 @@
+# 严禁提交包含真实钉钉 Webhook 和加签密钥的本地配置文件！
+config.json
+.env
+
+# 本地运行状态与日志（GitHub Actions 使用 Actions Cache 持久化状态）
+state.json
+state.json.tmp
+logs/
+*.log
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+.venv/
+venv/
