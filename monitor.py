@@ -276,11 +276,76 @@ def extract_div_by_class(html_text: str, class_name: str) -> str:
     return html_text[start:]
 
 
+class AdaptivePollController:
+    """根据近期 429 限流频率自动在快速间隔（如 30s）与稳态间隔（如 45s）之间切换。"""
+
+    def __init__(
+        self,
+        base_interval: int,
+        fallback_interval: int = 0,
+        threshold: int = 2,
+        window_seconds: int = 1800,
+        recover_seconds: int = 7200,
+    ):
+        self.base_interval = max(10, int(base_interval))
+        self.fallback_interval = int(fallback_interval)
+        self.enabled = self.fallback_interval > self.base_interval
+        self.threshold = max(1, int(threshold))
+        self.window_seconds = max(60, int(window_seconds))
+        self.recover_seconds = max(300, int(recover_seconds))
+        self.current_interval = self.base_interval
+        self._episodes: deque[float] = deque()
+        self._last_episode_ts: Optional[float] = None
+
+    def record_rate_limit(self, now: Optional[float] = None, dedupe_seconds: float = 60.0) -> None:
+        ts = time.monotonic() if now is None else float(now)
+        if self._last_episode_ts is None or (ts - self._last_episode_ts) >= dedupe_seconds:
+            self._episodes.append(ts)
+            self._last_episode_ts = ts
+
+    def evaluate(self, now: Optional[float] = None) -> int:
+        if not self.enabled:
+            return self.current_interval
+        ts = time.monotonic() if now is None else float(now)
+        while self._episodes and (ts - self._episodes[0]) > self.window_seconds:
+            self._episodes.popleft()
+
+        if self.current_interval < self.fallback_interval and len(self._episodes) >= self.threshold:
+            self.current_interval = self.fallback_interval
+            logging.warning(
+                "检测到 %d 分钟内触发 %d 次 429 限流，自动将刷新间隔从 %d 秒调整为 %d 秒。",
+                self.window_seconds // 60,
+                len(self._episodes),
+                self.base_interval,
+                self.current_interval,
+            )
+        elif (
+            self.current_interval > self.base_interval
+            and len(self._episodes) == 0
+            and self._last_episode_ts is not None
+            and (ts - self._last_episode_ts) >= self.recover_seconds
+        ):
+            self.current_interval = self.base_interval
+            logging.info(
+                "连续 %d 分钟无 429 限流，自动恢复刷新间隔为 %d 秒。",
+                self.recover_seconds // 60,
+                self.current_interval,
+            )
+        return self.current_interval
+
+
 class KanongScraper:
-    def __init__(self, forum_url: str, timeout: int = 15, min_request_interval: float = 1.5):
+    def __init__(
+        self,
+        forum_url: str,
+        timeout: int = 15,
+        min_request_interval: float = 1.5,
+        on_rate_limit: Optional[Callable[[], None]] = None,
+    ):
         self.forum_url = forum_url
         self.timeout = timeout
         self.min_request_interval = max(0.0, float(min_request_interval))
+        self.on_rate_limit = on_rate_limit
         self._last_request_ts: float = 0.0
         self.session = requests.Session()
         self.session.headers.update(
@@ -342,6 +407,8 @@ class KanongScraper:
                     raise HttpStatusError(404, f"页面不存在 (404): {url}")
 
                 if resp.status_code in (429, 503):
+                    if resp.status_code == 429 and self.on_rate_limit is not None:
+                        self.on_rate_limit()
                     last_status = resp.status_code
                     last_err = HttpStatusError(
                         resp.status_code,
@@ -1183,6 +1250,18 @@ def main() -> int:
     timeout = int(mon.get("request_timeout_seconds", 15))
     request_interval = float(mon.get("request_interval_seconds", 1.5))
     poll_interval = max(10, int(mon.get("poll_interval_seconds", 60)))
+    fallback_poll_interval = int(mon.get("rate_limit_poll_interval_seconds", 0))
+    rate_limit_threshold = max(1, int(mon.get("rate_limit_threshold", 2)))
+    rate_limit_window = max(60, int(mon.get("rate_limit_window_seconds", 1800)))
+    rate_limit_recover = max(300, int(mon.get("rate_limit_recover_seconds", 7200)))
+
+    poll_ctrl = AdaptivePollController(
+        base_interval=poll_interval,
+        fallback_interval=fallback_poll_interval,
+        threshold=rate_limit_threshold,
+        window_seconds=rate_limit_window,
+        recover_seconds=rate_limit_recover,
+    )
 
     state_file = Path(mon.get("state_file", "state.json"))
     if not state_file.is_absolute():
@@ -1191,7 +1270,12 @@ def main() -> int:
         state_file.unlink()
         logging.info("已重置状态文件: %s", state_file)
 
-    scraper = KanongScraper(forum_url=forum_url, timeout=timeout, min_request_interval=request_interval)
+    scraper = KanongScraper(
+        forum_url=forum_url,
+        timeout=timeout,
+        min_request_interval=request_interval,
+        on_rate_limit=poll_ctrl.record_rate_limit,
+    )
     notifier: Optional[DingTalkNotifier] = None
 
     if not args.dry_run:
@@ -1229,12 +1313,18 @@ def main() -> int:
         logging.warning("检测到已有监控实例正在后台运行，为避免重复推送本次自动退出。")
         return 0
 
+    adaptive_note = (
+        f"（{rate_limit_window // 60}分钟内≥{rate_limit_threshold}次429自动切 {fallback_poll_interval} 秒）"
+        if poll_ctrl.enabled
+        else ""
+    )
     logging.info(
-        "启动持续监控 (PID=%d) | 目标: %s | 模式: %s | 刷新间隔: %d 秒%s",
+        "启动持续监控 (PID=%d) | 目标: %s | 模式: %s | 刷新间隔: %d 秒%s%s",
         os.getpid(),
         forum_url,
         mon.get("mode", "new_appear"),
-        poll_interval,
+        poll_ctrl.current_interval,
+        adaptive_note,
         f" | 运行时长: {args.duration_seconds} 秒" if args.duration_seconds > 0 else "",
     )
     deadline = (time.monotonic() + args.duration_seconds) if args.duration_seconds > 0 else None
@@ -1244,18 +1334,19 @@ def main() -> int:
         except Exception as exc:
             logging.exception("本轮抓取/推送异常，将在下轮自动重试: %s", exc)
 
+        active_interval = poll_ctrl.evaluate()
         if deadline is not None:
             remaining = deadline - time.monotonic()
-            if remaining < poll_interval:
+            if remaining < active_interval:
                 logging.info(
                     "剩余运行时长 (%.1f 秒) 不足一个刷新间隔 (%d 秒)，本轮任务结束。",
                     max(0.0, remaining),
-                    poll_interval,
+                    active_interval,
                 )
                 break
-            sleep_sec = poll_interval
+            sleep_sec = active_interval
         else:
-            sleep_sec = poll_interval
+            sleep_sec = active_interval
 
         _sleep_interruptible(sleep_sec)
 

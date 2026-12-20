@@ -9,7 +9,8 @@
   },
   "monitor": {
     "mode": "new_appear",
-    "poll_interval_seconds": 60,
+    "poll_interval_seconds": 30,
+    "rate_limit_poll_interval_seconds": 45,
     "initial_send_count": 3,
     "max_images_per_post": 4,
     "max_body_chars": 300,

@@ -51,7 +51,8 @@
 | --- | --- |
 | `dingtalk.msg_type` | `actionCard`（默认，图文 Markdown + 底部「查看原帖」按钮）或 `markdown`（纯 Markdown 图文链接，支持 `at_all: true`） |
 | `monitor.mode` | `new_appear`（默认，页面新出现的帖子各推一次，不重复刷屏）<br>`new_post_only`（仅推新发布的帖子，忽略旧帖被回复顶上来）<br>`lastpost_update`（新帖或老帖有新回复时都推） |
-| `monitor.poll_interval_seconds` | 刷新间隔（秒），默认 `60` |
+| `monitor.poll_interval_seconds` | 刷新间隔（秒），默认 `60`（推荐 `30` 配合下方自适应限流切换） |
+| `monitor.rate_limit_poll_interval_seconds` | 当 30 分钟内触发多次 `429` 限流时自动切换到的稳态刷新间隔（例如设为 `45`，留空或 `0` 表示关闭自动调速） |
 | `monitor.initial_send_count` | 首次启动时推送最新几条，默认 `3`（避免首次刷屏触发钉钉每分钟 20 条限流） |
 | `monitor.include_keywords` | 仅推送包含任意指定关键词的帖子，例如 `["浦发", "红包"]`，留空表示全部推送 |
 | `monitor.exclude_keywords` | 屏蔽包含指定关键词的帖子 |
