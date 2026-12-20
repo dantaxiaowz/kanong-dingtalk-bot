@@ -37,6 +37,8 @@
     "include_keywords": [],
     "exclude_keywords": [],
     "send_delay_seconds": 3.5,
+    "request_interval_seconds": 1.5,
+    "max_pages": 3,
     "request_timeout_seconds": 15,
     "state_file": "state.json"
   }
@@ -54,6 +56,8 @@
 | `monitor.include_keywords` | 仅推送包含任意指定关键词的帖子，例如 `["浦发", "红包"]`，留空表示全部推送 |
 | `monitor.exclude_keywords` | 屏蔽包含指定关键词的帖子 |
 | `monitor.only_with_images` | 设为 `true` 时只推送带图片的帖子 |
+| `monitor.max_pages` | 当第 1 页全为未读新帖时最多自动翻页补抓几页（默认 `3`，可防止限流恢复或定时延迟后漏帖） |
+| `monitor.request_interval_seconds` | 访问论坛任意两次 HTTP 请求的最小间隔秒数（默认 `1.5`，防止过滤跳过时连续抓取触发 429） |
 
 ## 3. 运行方式
 

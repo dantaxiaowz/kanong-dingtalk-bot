@@ -50,21 +50,11 @@ git push -u origin main
 
 ---
 
-## 进阶：公开仓库实现“近 50 秒级”实时推送
+## 进阶：公开仓库已默认启用“近 50 秒级”实时推送
 
-GitHub Actions 的 `cron` 最短约每 5 分钟触发一次。如果你建的是 **Public（公开仓库，免费无限时长）**，想接近每 50 秒抓一次，可以把 `.github/workflows/kanong-monitor.yml` 第 61 行的：
+GitHub Actions 的 `cron` 最短约每 5 分钟触发一次。当前 `.github/workflows/kanong-monitor.yml` 已默认在每次 5 分钟定时触发后，内部每 50 秒循环抓取一轮（`--duration-seconds 240`，持续约 4 分钟），然后自动保存 `state.json` 并交接给下一次定时任务；同时 `config.github.json` 启用了 `max_pages: 5`，即使某次定时调度延迟导致单页（18 条）被新帖刷满，也会自动向后翻页补抓，避免漏帖。
 
-```yaml
-python monitor.py --config config.github.json --no-log-file --once
-```
-
-改为：
-
-```yaml
-python monitor.py --config config.github.json --no-log-file --duration-seconds 240
-```
-
-这样每次 5 分钟定时触发后，云端任务会在内部每 50 秒循环抓取一轮（持续 4 分钟），然后自动保存 `state.json` 并交接给下一次定时任务。
+（如果改用私有仓库需节省额度，可将 `.github/workflows/kanong-monitor.yml` 第 6 行的 `cron` 改为 `*/25 * * * *`，并把第 54 行默认的 `'loop'` 改为 `'once'`。）
 
 ---
 

@@ -7,13 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: '运行模式：once(单次抓取) / loop(持续轮询240秒) / test(发1条测试消息)'
+        description: '运行模式：loop(持续轮询240秒) / once(单次抓取) / test(发1条测试消息)'
         required: false
-        default: 'once'
+        default: 'loop'
         type: choice
         options:
-          - once
           - loop
+          - once
           - test
 
 concurrency:
@@ -51,7 +51,7 @@ jobs:
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
           DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
           DINGTALK_KEYWORD: ${{ secrets.DINGTALK_KEYWORD }}
-          INPUT_MODE: ${{ inputs.mode || 'once' }}
+          INPUT_MODE: ${{ inputs.mode || 'loop' }}
         run: |
           if [ -z "$DINGTALK_WEBHOOK" ]; then
             echo "::error::未配置 GitHub Secret: DINGTALK_WEBHOOK！请到仓库 Settings -> Secrets and variables -> Actions 中添加。"
@@ -60,12 +60,11 @@ jobs:
 
           if [ "$INPUT_MODE" = "test" ]; then
             python monitor.py --config config.github.json --no-log-file --test-send
-          elif [ "$INPUT_MODE" = "loop" ]; then
-            python monitor.py --config config.github.json --no-log-file --duration-seconds 240
-          else
-            # 如需在公开仓库中实现约 50 秒一次的近实时推送，可将下行改为：
-            # python monitor.py --config config.github.json --no-log-file --duration-seconds 240
+          elif [ "$INPUT_MODE" = "once" ]; then
             python monitor.py --config config.github.json --no-log-file --once
+          else
+            # 公开仓库默认每 5 分钟触发后循环抓取 240 秒（约 50 秒一轮），实现近实时推送
+            python monitor.py --config config.github.json --no-log-file --duration-seconds 240
           fi
 
       - name: 保存最新推送去重状态 (state.json)

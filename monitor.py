@@ -15,6 +15,7 @@ import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import random
 import re
 import signal
 import sys
@@ -24,7 +25,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import requests
 
@@ -70,6 +71,22 @@ def _handle_signal(signum: int, _frame: Any) -> None:
     global STOP_REQUESTED
     STOP_REQUESTED = True
     logging.info("收到退出信号 (%s)，将在当前步骤结束后安全退出...", signum)
+
+
+def _sleep_interruptible(seconds: float) -> None:
+    """可响应退出信号的分段休眠。"""
+    end = time.monotonic() + max(0.0, float(seconds))
+    while not STOP_REQUESTED:
+        rem = end - time.monotonic()
+        if rem <= 0:
+            break
+        time.sleep(min(0.5, rem))
+
+
+class HttpStatusError(RuntimeError):
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 @dataclass
@@ -127,13 +144,16 @@ def acquire_single_instance_lock(mutex_name: str = "Global\\KanongDingTalkMonito
         import ctypes
 
         kernel32 = ctypes.windll.kernel32
+        ERROR_ACCESS_DENIED = 5
+        ERROR_ALREADY_EXISTS = 183
         handle = kernel32.CreateMutexW(None, False, mutex_name)
         if not handle and mutex_name.startswith("Global\\"):
+            if kernel32.GetLastError() == ERROR_ACCESS_DENIED:
+                return False
             handle = kernel32.CreateMutexW(None, False, "Local\\KanongDingTalkMonitorMutex")
         if not handle:
             return True
         last_err = kernel32.GetLastError()
-        ERROR_ALREADY_EXISTS = 183
         if last_err == ERROR_ALREADY_EXISTS:
             kernel32.CloseHandle(handle)
             return False
@@ -235,10 +255,33 @@ def extract_images_from_html(fragment: str, base_url: str = BASE_URL) -> List[st
     return images
 
 
+def extract_div_by_class(html_text: str, class_name: str) -> str:
+    """提取指定 class 的完整 <div>...</div> 内容（支持嵌套 div，避免非贪婪正则提前截断）。"""
+    m = re.search(
+        rf'<div\b[^>]*\bclass="[^"]*\b{re.escape(class_name)}\b[^"]*"[^>]*>',
+        html_text,
+        flags=re.I,
+    )
+    if not m:
+        return ""
+    start = m.end()
+    depth = 1
+    for tag in re.finditer(r"<(/?)div\b[^>]*>", html_text[start:], flags=re.I):
+        if tag.group(1) == "/":
+            depth -= 1
+            if depth == 0:
+                return html_text[start : start + tag.start()]
+        else:
+            depth += 1
+    return html_text[start:]
+
+
 class KanongScraper:
-    def __init__(self, forum_url: str, timeout: int = 15):
+    def __init__(self, forum_url: str, timeout: int = 15, min_request_interval: float = 1.5):
         self.forum_url = forum_url
         self.timeout = timeout
+        self.min_request_interval = max(0.0, float(min_request_interval))
+        self._last_request_ts: float = 0.0
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -249,24 +292,144 @@ class KanongScraper:
             }
         )
 
+    def _throttle_request(self) -> None:
+        if self.min_request_interval <= 0 or self._last_request_ts <= 0:
+            return
+        elapsed = time.monotonic() - self._last_request_ts
+        if elapsed < self.min_request_interval:
+            _sleep_interruptible(self.min_request_interval - elapsed)
+
+    @staticmethod
+    def _parse_retry_after(header_value: Optional[str]) -> Optional[float]:
+        if not header_value:
+            return None
+        val = header_value.strip()
+        try:
+            sec = float(val)
+            if sec > 0:
+                return min(max(sec, 5.0), 60.0)
+        except ValueError:
+            pass
+        return None
+
+    def _build_page_url(self, page: int) -> str:
+        if page <= 1:
+            return self.forum_url
+        parts = urllib.parse.urlsplit(self.forum_url)
+        if parts.query or parts.path.endswith(".php"):
+            params = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True) if k != "page"]
+            params.append(("page", str(page)))
+            return urllib.parse.urlunsplit(
+                (parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(params), parts.fragment)
+            )
+        new_path, count = re.subn(r"-\d+(\.html?)$", f"-{page}\\1", parts.path, count=1, flags=re.I)
+        if count:
+            return urllib.parse.urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, parts.fragment))
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, f"page={page}", parts.fragment))
+
     def _get_html(self, url: str, retries: int = 3) -> str:
         last_err: Optional[Exception] = None
+        last_status: Optional[int] = None
         for attempt in range(1, retries + 1):
+            if STOP_REQUESTED:
+                raise RuntimeError(f"收到退出信号，中止请求: {url}")
+            self._throttle_request()
             try:
                 resp = self.session.get(url, timeout=self.timeout)
+                self._last_request_ts = time.monotonic()
+
+                if resp.status_code == 404:
+                    raise HttpStatusError(404, f"页面不存在 (404): {url}")
+
+                if resp.status_code in (429, 503):
+                    last_status = resp.status_code
+                    last_err = HttpStatusError(
+                        resp.status_code,
+                        f"{resp.status_code} {resp.reason or 'Rate Limited'} for url: {url}",
+                    )
+                    if attempt < retries and not STOP_REQUESTED:
+                        retry_after = self._parse_retry_after(resp.headers.get("Retry-After"))
+                        wait = (
+                            retry_after
+                            if retry_after is not None
+                            else min(60.0, 8.0 * (2 ** (attempt - 1)) + random.uniform(0.5, 3.0))
+                        )
+                        logging.warning(
+                            "请求被限流 (%s/%s, HTTP %d) %s，%.1f秒后退避重试",
+                            attempt,
+                            retries,
+                            resp.status_code,
+                            url,
+                            wait,
+                        )
+                        _sleep_interruptible(wait)
+                        self._last_request_ts = time.monotonic()
+                        continue
+                    raise last_err
+
                 resp.raise_for_status()
                 return decode_html_bytes(resp.content, resp.encoding)
+            except HttpStatusError:
+                raise
             except Exception as exc:
+                self._last_request_ts = time.monotonic()
                 last_err = exc
-                if attempt < retries:
-                    wait = attempt * 1.5
+                if attempt < retries and not STOP_REQUESTED:
+                    wait = attempt * 2.0 + random.uniform(0.2, 1.0)
                     logging.warning("请求失败 (%s/%s) %s: %s，%.1f秒后重试", attempt, retries, url, exc, wait)
-                    time.sleep(wait)
+                    _sleep_interruptible(wait)
+        if last_status is not None:
+            raise HttpStatusError(last_status, f"请求失败: {url} -> {last_err}")
         raise RuntimeError(f"请求失败: {url} -> {last_err}")
 
-    def fetch_thread_list(self, include_pinned: bool = False) -> List[ThreadItem]:
-        page_html = self._get_html(self.forum_url)
+    def fetch_thread_list(self, include_pinned: bool = False, page: int = 1) -> List[ThreadItem]:
+        page_url = self._build_page_url(page)
+        page_html = self._get_html(page_url)
         return self.parse_forum_list(page_html, include_pinned=include_pinned)
+
+    def fetch_thread_list_pages(
+        self,
+        include_pinned: bool = False,
+        max_pages: int = 1,
+        should_continue: Optional[Callable[[List[ThreadItem]], bool]] = None,
+    ) -> List[ThreadItem]:
+        """按页抓取帖子列表；仅当上一页全为未读新帖且未达上限时继续翻页补抓，并自动按 tid 去重。"""
+        pages_limit = max(1, int(max_pages))
+        combined: List[ThreadItem] = []
+        seen_tids = set()
+
+        for page in range(1, pages_limit + 1):
+            if STOP_REQUESTED:
+                break
+            try:
+                page_items = self.fetch_thread_list(include_pinned=include_pinned, page=page)
+            except Exception as exc:
+                if page == 1:
+                    raise
+                logging.warning("翻页补抓第 %d 页失败，将先处理已获取的 %d 条帖子: %s", page, len(combined), exc)
+                break
+
+            if not page_items:
+                break
+
+            added_this_page = 0
+            for item in page_items:
+                if item.tid not in seen_tids:
+                    seen_tids.add(item.tid)
+                    combined.append(item)
+                    added_this_page += 1
+
+            if page > 1:
+                logging.info("翻页补抓第 %d 页成功，新增 %d 条帖子（累计 %d 条）", page, added_this_page, len(combined))
+
+            if added_this_page == 0:
+                break
+            if page >= pages_limit:
+                break
+            if should_continue is None or not should_continue(page_items):
+                break
+
+        return combined
 
     @staticmethod
     def parse_forum_list(page_html: str, include_pinned: bool = False) -> List[ThreadItem]:
@@ -439,10 +602,10 @@ class KanongScraper:
             images.extend(extract_images_from_html(raw_post, base_url=BASE_URL))
             body_text = clean_html_text(raw_post)
 
-        # 附件图区 (<div class="pattl">)
-        pattl_m = re.search(r'<div\s+class="pattl"[^>]*>(.*?)</div>\s*</div>', first_post_html, flags=re.S)
-        if pattl_m:
-            for img in extract_images_from_html(pattl_m.group(1), base_url=BASE_URL):
+        # 附件图区 (<div class="pattl">)，使用嵌套 div 平衡提取避免多图时被提前截断
+        pattl_html = extract_div_by_class(first_post_html, "pattl")
+        if pattl_html:
+            for img in extract_images_from_html(pattl_html, base_url=BASE_URL):
                 if img not in images:
                     images.append(img)
 
@@ -510,17 +673,19 @@ def build_dingtalk_payload(
         lines.append("")
         lines.append(f"![图片{idx}]({escape_md_url(img_url)})")
 
+    # actionCard 不支持 @所有人；若开启 at_all 自动切为 markdown
+    effective_type = "markdown" if (at_all or msg_type.lower() == "markdown") else "actionCard"
+
     if keyword and keyword not in "\n".join(lines):
         lines.append("")
         lines.append(f"标签：{keyword}")
 
-    lines.append("")
-    lines.append(f"[点击查看原帖]({safe_url})")
+    # actionCard 底部已有 singleTitle「查看原帖」按钮，仅在 markdown 模式下附加正文末尾链接
+    if effective_type == "markdown":
+        lines.append("")
+        lines.append(f"[点击查看原帖]({safe_url})")
 
     md_text = "\n".join(lines)
-
-    # actionCard 不支持 @所有人；若开启 at_all 自动切为 markdown
-    effective_type = "markdown" if (at_all or msg_type.lower() == "markdown") else "actionCard"
 
     if effective_type == "markdown":
         return {
@@ -567,6 +732,8 @@ class DingTalkNotifier:
         self.send_delay_seconds = max(0.0, float(send_delay_seconds))
         self.timeout = timeout
         self._sent_timestamps: deque[float] = deque()
+        self.session = requests.Session()
+        self.last_error_should_stop_cycle: bool = False
 
     def build_signed_url(self, timestamp_ms: Optional[int] = None) -> str:
         if not self.secret:
@@ -587,17 +754,18 @@ class DingTalkNotifier:
             wait = 60.5 - (now - self._sent_timestamps[0])
             if wait > 0:
                 logging.info("触发钉钉频控保护（每分钟最多%d条），等待 %.1f 秒...", self.MAX_PER_MINUTE, wait)
-                time.sleep(wait)
+                _sleep_interruptible(wait)
 
         if self._sent_timestamps and self.send_delay_seconds > 0:
             elapsed = time.monotonic() - self._sent_timestamps[-1]
             if elapsed < self.send_delay_seconds:
-                time.sleep(self.send_delay_seconds - elapsed)
+                _sleep_interruptible(self.send_delay_seconds - elapsed)
 
     def send_thread(self, item: ThreadItem) -> bool:
         if not self.webhook:
             raise ValueError("钉钉 Webhook 未配置！请在 config.json 中填写 dingtalk.webhook。")
 
+        self.last_error_should_stop_cycle = False
         payload = build_dingtalk_payload(
             item=item,
             msg_type=self.msg_type,
@@ -606,10 +774,24 @@ class DingTalkNotifier:
         )
         self._respect_rate_limit()
 
-        url = self.build_signed_url()
-        resp = requests.post(url, json=payload, timeout=self.timeout)
-        resp.raise_for_status()
-        data = resp.json()
+        data: Optional[Dict[str, Any]] = None
+        for attempt in range(1, 3):
+            try:
+                url = self.build_signed_url()
+                resp = self.session.post(url, json=payload, timeout=self.timeout)
+                resp.raise_for_status()
+                data = resp.json()
+                break
+            except Exception as exc:
+                if attempt < 2 and not STOP_REQUESTED:
+                    logging.warning("钉钉推送请求异常 [%s] (%d/2): %s，2秒后重试", item.tid, attempt, exc)
+                    _sleep_interruptible(2.0)
+                    continue
+                logging.error("钉钉推送请求失败 [%s]: %s", item.tid, exc)
+                self.last_error_should_stop_cycle = True
+                return False
+
+        assert data is not None
         self._sent_timestamps.append(time.monotonic())
 
         errcode = data.get("errcode", -1)
@@ -621,10 +803,13 @@ class DingTalkNotifier:
         hint = ""
         if errcode == 310000:
             hint = "（提示：请检查钉钉机器人安全设置中的“加签 Secret”或“自定义关键词”是否与 config.json 一致）"
+            self.last_error_should_stop_cycle = True
         elif errcode == 300001:
             hint = "（提示：Webhook access_token 无效或已失效）"
+            self.last_error_should_stop_cycle = True
         elif errcode == 130101:
             hint = "（提示：触发钉钉每分钟20条限流）"
+            self.last_error_should_stop_cycle = True
         logging.error("钉钉推送失败 [%s]: errcode=%s errmsg=%s %s", item.tid, errcode, errmsg, hint)
         return False
 
@@ -645,11 +830,27 @@ class StateStore:
             self.max_tid = 0
             self.seen_tids = {}
             return
-        with self.path.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-        self.initialized = bool(data.get("initialized", True))
-        self.max_tid = int(data.get("max_tid", 0))
-        self.seen_tids = {str(k): str(v) for k, v in data.get("seen_tids", {}).items()}
+        try:
+            with self.path.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("state.json 根节点不是 JSON 对象")
+            self.initialized = bool(data.get("initialized", True))
+            self.max_tid = int(data.get("max_tid", 0))
+            raw_seen = data.get("seen_tids", {})
+            if not isinstance(raw_seen, dict):
+                raise ValueError("state.json 中 seen_tids 不是字典")
+            self.seen_tids = {str(k): str(v) for k, v in raw_seen.items()}
+        except Exception as exc:
+            backup = self.path.with_name(f"{self.path.name}.corrupt.{datetime.now().strftime('%Y%m%d%H%M%S')}")
+            try:
+                os.replace(self.path, backup)
+                logging.error("状态文件 %s 已损坏 (%s)，已备份至 %s 并重置状态。", self.path, exc, backup)
+            except Exception:
+                logging.error("状态文件 %s 已损坏 (%s)，将以空状态重新初始化。", self.path, exc)
+            self.initialized = False
+            self.max_tid = 0
+            self.seen_tids = {}
 
     def save(self) -> None:
         # 控制历史体积，仅保留最新的 MAX_HISTORY 条
@@ -668,11 +869,18 @@ class StateStore:
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         with tmp.open("w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+        for attempt in range(3):
+            try:
+                os.replace(tmp, self.path)
+                break
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.1)
 
-    def mark_seen(self, item: ThreadItem) -> None:
+    def mark_seen(self, item: ThreadItem, advance_max_tid: bool = True) -> None:
         self.seen_tids[item.tid] = item.last_post_time or item.post_time
-        if item.tid.isdigit():
+        if advance_max_tid and item.tid.isdigit():
             self.max_tid = max(self.max_tid, int(item.tid))
 
 
@@ -752,12 +960,47 @@ def run_cycle(
     only_with_images = bool(mon.get("only_with_images", False))
     include_keywords = list(mon.get("include_keywords", []))
     exclude_keywords = list(mon.get("exclude_keywords", []))
+    max_pages = max(1, int(mon.get("max_pages", 3)))
 
-    threads = scraper.fetch_thread_list(include_pinned=include_pinned)
+    def _need_next_page(page_items: List[ThreadItem]) -> bool:
+        regular = [t for t in page_items if not t.is_pinned]
+        if not regular:
+            return False
+        if mode == "new_post_only":
+            return all(
+                (int(t.tid) if t.tid.isdigit() else 0) > state.max_tid and t.tid not in state.seen_tids
+                for t in regular
+            )
+        if mode == "lastpost_update":
+            return all(
+                (t.tid not in state.seen_tids)
+                or (bool(t.last_post_time) and t.last_post_time != state.seen_tids.get(t.tid))
+                for t in regular
+            )
+        return all(t.tid not in state.seen_tids for t in regular)
+
+    if dry_run or not state.initialized:
+        threads = scraper.fetch_thread_list_pages(include_pinned=include_pinned, max_pages=1)
+    else:
+        threads = scraper.fetch_thread_list_pages(
+            include_pinned=include_pinned,
+            max_pages=max_pages,
+            should_continue=_need_next_page,
+        )
+
     logging.info("抓取列表成功，共获取 %d 条帖子（置顶=%s）", len(threads), include_pinned)
 
+    # 防止站点维护/反爬返回空页面时误初始化或污染状态
+    if not threads:
+        logging.warning("本轮未解析到任何帖子（可能遭遇站点维护、反爬拦截或页面结构变更），跳过状态更新。")
+        if dry_run:
+            return 0
+        if not state.initialized:
+            raise RuntimeError("首次运行未抓取到任何帖子，拒绝初始化 state.json。")
+        return 0
+
     if dry_run:
-        sample = threads[: (limit if limit is not None else initial_send_count)]
+        sample = threads[: (max(0, limit) if limit is not None else max(0, initial_send_count))]
         for idx, item in enumerate(sample, start=1):
             scraper.enrich_thread_detail(item, max_images=max_images, max_body_chars=max_body_chars)
             passed = matches_filters(item, include_keywords, exclude_keywords, only_with_images)
@@ -779,9 +1022,11 @@ def run_cycle(
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         return len(sample)
 
-    candidates, to_skip = select_candidates(threads, state, mode=mode, initial_send_count=initial_send_count)
-    if limit is not None:
-        candidates = candidates[-limit:]
+    effective_initial = max(0, limit) if (not state.initialized and limit is not None) else initial_send_count
+    candidates, to_skip = select_candidates(threads, state, mode=mode, initial_send_count=effective_initial)
+    if state.initialized and limit is not None:
+        # 从最旧的未推帖子开始处理，避免跳过中间未推的帖子
+        candidates = candidates[: max(0, limit)]
 
     # 先把首次启动跳过的旧帖标记已读
     if not state.initialized:
@@ -796,17 +1041,51 @@ def run_cycle(
         return 0
 
     sent_count = 0
+    has_failure = False
+    needs_detail_for_filter = bool(only_with_images or include_keywords or exclude_keywords)
+
     for item in candidates:
         if STOP_REQUESTED:
             break
+
+        detail_failed = False
+        detail_not_found = False
+        detail_rate_limited = False
         try:
             scraper.enrich_thread_detail(item, max_images=max_images, max_body_chars=max_body_chars)
+        except HttpStatusError as exc:
+            if exc.status_code == 404:
+                detail_not_found = True
+                logging.info("帖子 [%s] 详情返回 404（可能已删除），跳过并标记已读。", item.tid)
+            elif exc.status_code == 429:
+                detail_rate_limited = True
+                logging.warning("抓取详情 [%s] 触发 429 限流，暂停本轮剩余抓取，等待下轮重试: %s", item.tid, exc)
+            else:
+                detail_failed = True
+                logging.warning("抓取详情失败 [%s]: %s", item.tid, exc)
         except Exception as exc:
-            logging.warning("抓取详情失败 [%s]，将使用列表摘要推送: %s", item.tid, exc)
+            detail_failed = True
+            logging.warning("抓取详情失败 [%s]: %s", item.tid, exc)
+
+        if detail_rate_limited:
+            has_failure = True
+            break
+
+        if detail_not_found:
+            state.mark_seen(item, advance_max_tid=not has_failure)
+            state.save()
+            continue
+
+        if detail_failed:
+            if needs_detail_for_filter:
+                has_failure = True
+                logging.warning("帖子 [%s] 详情抓取失败且已启用过滤条件，暂不标记已读，将在下轮重试。", item.tid)
+                continue
+            logging.warning("帖子 [%s] 详情抓取失败，将使用列表摘要推送。", item.tid)
 
         if not matches_filters(item, include_keywords, exclude_keywords, only_with_images):
             logging.info("跳过不符合过滤条件的帖子: [%s] %s", item.tid, item.title[:40])
-            state.mark_seen(item)
+            state.mark_seen(item, advance_max_tid=not has_failure)
             state.save()
             continue
 
@@ -814,10 +1093,25 @@ def run_cycle(
         ok = notifier.send_thread(item)
         if ok:
             sent_count += 1
-            state.mark_seen(item)
+            # 若本轮前面已有失败帖子，不推进 max_tid 水位，确保失败帖子下轮仍会被 new_post_only 重试且本帖不重复
+            state.mark_seen(item, advance_max_tid=not has_failure)
             state.save()
         else:
-            logging.warning("帖子 [%s] 本轮未送达，将在下轮重试。", item.tid)
+            has_failure = True
+            logging.warning("帖子 [%s] 本轮未送达，已保留水位将在下轮重试。", item.tid)
+            if notifier.last_error_should_stop_cycle:
+                logging.warning("检测到钉钉限流/鉴权/网络异常，提前结束本轮推送，下轮自动重试。")
+                break
+
+    # 若本轮所有候选均处理完毕且无失败，可将 max_tid 对齐到当前列表中已送达的最大 tid
+    if not has_failure and not STOP_REQUESTED and limit is None:
+        reconciled_max = state.max_tid
+        for t in threads:
+            if t.tid in state.seen_tids and t.tid.isdigit():
+                reconciled_max = max(reconciled_max, int(t.tid))
+        if reconciled_max > state.max_tid:
+            state.max_tid = reconciled_max
+            state.save()
 
     return sent_count
 
@@ -887,6 +1181,7 @@ def main() -> int:
     mon = cfg.get("monitor", {})
     dt_cfg = cfg.get("dingtalk", {})
     timeout = int(mon.get("request_timeout_seconds", 15))
+    request_interval = float(mon.get("request_interval_seconds", 1.5))
     poll_interval = max(10, int(mon.get("poll_interval_seconds", 60)))
 
     state_file = Path(mon.get("state_file", "state.json"))
@@ -896,7 +1191,7 @@ def main() -> int:
         state_file.unlink()
         logging.info("已重置状态文件: %s", state_file)
 
-    scraper = KanongScraper(forum_url=forum_url, timeout=timeout)
+    scraper = KanongScraper(forum_url=forum_url, timeout=timeout, min_request_interval=request_interval)
     notifier: Optional[DingTalkNotifier] = None
 
     if not args.dry_run:
@@ -951,20 +1246,18 @@ def main() -> int:
 
         if deadline is not None:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                logging.info("已达到设定运行时长 (%d 秒)，本轮任务结束。", args.duration_seconds)
+            if remaining < poll_interval:
+                logging.info(
+                    "剩余运行时长 (%.1f 秒) 不足一个刷新间隔 (%d 秒)，本轮任务结束。",
+                    max(0.0, remaining),
+                    poll_interval,
+                )
                 break
-            sleep_sec = min(poll_interval, int(remaining))
-            if sleep_sec <= 0:
-                break
+            sleep_sec = poll_interval
         else:
             sleep_sec = poll_interval
 
-        # 分段休眠以便 Ctrl+C 立即响应
-        for _ in range(sleep_sec):
-            if STOP_REQUESTED:
-                break
-            time.sleep(1)
+        _sleep_interruptible(sleep_sec)
 
     logging.info("监控程序已安全退出。")
     return 0
